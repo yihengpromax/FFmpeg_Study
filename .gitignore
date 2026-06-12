@@ -38,11 +38,14 @@
 *.exe
 *.out
 *.app
+*.user
+
 
 # Build directories
 build/
 Build/
 build-*/
+MediaPlayer/build/
 
 # CMake generated files
 CMakeFiles/

@@ -19,7 +19,6 @@ DecodeWorker::DecodeWorker(QObject *parent) : QObject(parent)
 DecodeWorker::~DecodeWorker()
 {
     stop();
-    closeMedia();
     avformat_network_deinit();
 }
 
@@ -33,7 +32,8 @@ void DecodeWorker::start()
     if (m_running) return;
     m_running = true;
     m_paused = false;
-    runDecoding();
+
+    playVideo(m_filePath);
 }
 
 void DecodeWorker::stop()
@@ -60,557 +60,301 @@ void DecodeWorker::seekTo(qint64 timestampMs)
     m_seekTarget = timestampMs;
 }
 
-bool DecodeWorker::openMedia()
+bool DecodeWorker::initDecoder(AVFormatContext *pFormatCtx, AVCodecContext **pCodecCtx, int *stmIdx, AVMediaType mediaType)
 {
-    if (!openInput())
-        return false;
-
-    if (!findStreams())
-        return false;
-
-    if (m_videoStreamIdx >= 0 && !initVideo())
+    int ret = av_find_best_stream(pFormatCtx, mediaType, -1, -1, nullptr, 0);
+    if (ret < 0)
     {
-        cleanup();
         return false;
     }
 
-    if (m_audioStreamIdx >= 0 && !initAudio())
+    *stmIdx = ret;
+    const AVCodec *pCodec = avcodec_find_decoder(pFormatCtx->streams[*stmIdx]->codecpar->codec_id);
+    if (!pCodec)
     {
-        cleanup();
+        qDebug() << "[ERROR]: "<< "avcodec_find_decoder failed.";
         return false;
     }
 
-    qint64 durationMs = 0;
-    if (m_formatCtx->duration != AV_NOPTS_VALUE)
+    *pCodecCtx = avcodec_alloc_context3(pCodec);
+    if (!pCodecCtx)
     {
-        durationMs = m_formatCtx->duration / (AV_TIME_BASE / 1000);
-    }
-    emit durationChanged(durationMs);
-
-    return true;
-}
-
-bool DecodeWorker::openInput()
-{
-    m_formatCtx = avformat_alloc_context();
-    if (!m_formatCtx)
-    {
-        qCritical() << "Cannot allocate format context";
+        qDebug() << "[ERROR]: "<< "avcodec_alloc_context3 failed.";
         return false;
     }
 
-    if (avformat_open_input(&m_formatCtx, m_filePath.toUtf8().constData(), nullptr, nullptr) < 0)
+    if (avcodec_parameters_to_context(*pCodecCtx, pFormatCtx->streams[*stmIdx]->codecpar) < 0)
     {
-        qCritical() << "Cannot open file:" << m_filePath;
+        qDebug() << "[ERROR]: "<< "avcodec_parameters_to_context failed.";
         return false;
     }
 
-    if (avformat_find_stream_info(m_formatCtx, nullptr) < 0)
+    // Open decoder
+    if (avcodec_open2(*pCodecCtx, pCodec, nullptr) < 0)
     {
-        qCritical() << "Cannot find stream info";
+        qDebug() << "[ERROR]: "<< "avcodec_open2 failed.";
         return false;
     }
 
     return true;
 }
 
-bool DecodeWorker::findStreams()
+// 成功案例
+bool DecodeWorker::playVideo(const QString &sFile)
 {
-    m_videoStreamIdx = -1;
-    m_audioStreamIdx = -1;
-
-    for (unsigned int i = 0; i < m_formatCtx->nb_streams; ++i)
+    bool bRst = true;
+    AVFormatContext *pFormatCtx = nullptr;
+    AVCodecContext *pVideoCodecCtx = nullptr, *pAudioCodecCtx = nullptr;
+    AVPacket *pPkt = nullptr;
+    AVFrame *pFrame = nullptr;
+    SwsContext* swsCtx = nullptr;
+    SwrContext* swrCtx = nullptr;
+    int stmVedioIdx = -1, stmAudioIdx = -1;
+    do
     {
-        AVCodecParameters *par = m_formatCtx->streams[i]->codecpar;
-        if (par->codec_type == AVMEDIA_TYPE_VIDEO && m_videoStreamIdx < 0)
+        if (avformat_open_input(&pFormatCtx, sFile.toUtf8().data(), nullptr, nullptr) < 0)
         {
-            m_videoStreamIdx = i;
+            qDebug() << "[ERROR]: "<< "avformat_open_input failed.";
+            bRst = false;
+            break;
         }
-        else if (par->codec_type == AVMEDIA_TYPE_AUDIO && m_audioStreamIdx < 0)
+
+        if (avformat_find_stream_info(pFormatCtx, nullptr) < 0)
         {
-            m_audioStreamIdx = i;
+            qDebug() << "[ERROR]: "<< "avformat_find_stream_info failed.";
+            bRst = false;
+            break;
         }
-    }
 
-    if (m_videoStreamIdx < 0 && m_audioStreamIdx < 0)
-    {
-        qCritical() << "No video or audio stream found";
-        return false;
-    }
-
-    return true;
-}
-
-bool DecodeWorker::initVideo()
-{
-    AVCodecParameters *par = m_formatCtx->streams[m_videoStreamIdx]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
-    if (!codec) {
-        qCritical() << "Video codec not found";
-        return false;
-    }
-
-    m_videoCodecCtx = avcodec_alloc_context3(codec);
-    if (!m_videoCodecCtx)
-    {
-        qCritical() << "Cannot allocate video codec context";
-        return false;
-    }
-
-    if (avcodec_parameters_to_context(m_videoCodecCtx, par) < 0)
-    {
-        qCritical() << "avcodec_parameters_to_context failed for video";
-        return false;
-    }
-
-    if (avcodec_open2(m_videoCodecCtx, codec, nullptr) < 0)
-    {
-        qCritical() << "Cannot open video codec";
-        return false;
-    }
-
-    m_videoFrame = av_frame_alloc();
-    if (!m_videoFrame)
-    {
-        qCritical() << "Cannot allocate video frame";
-        return false;
-    }
-
-    m_videoFrame->format = AV_PIX_FMT_YUV420P;
-    m_videoFrame->width = m_videoCodecCtx->width;
-    m_videoFrame->height = m_videoCodecCtx->height;
-    if (av_frame_get_buffer(m_videoFrame, 1) < 0)
-    {
-        qCritical() << "Cannot allocate video frame buffer";
-        return false;
-    }
-
-    av_log(nullptr, AV_LOG_INFO, "======================== File Information =================\n");
-    av_dump_format(m_formatCtx, 0, m_filePath.toUtf8().constData(), 0);
-    av_log(nullptr, AV_LOG_INFO, "======================== File Information END=================\n");
-
-    m_swsCtx = sws_getContext(
-        m_videoCodecCtx->width, m_videoCodecCtx->height, m_videoCodecCtx->pix_fmt,
-        m_videoCodecCtx->width, m_videoCodecCtx->height, AV_PIX_FMT_RGB32,
-        SWS_BICUBIC, nullptr, nullptr, nullptr);
-
-    if (!m_swsCtx)
-    {
-        qCritical() << "Cannot create sws context";
-        return false;
-    }
-
-    return true;
-}
-
-bool DecodeWorker::initAudio()
-{
-    AVCodecParameters *par = m_formatCtx->streams[m_audioStreamIdx]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
-    if (!codec)
-    {
-        qCritical() << "Audio codec not found";
-        return false;
-    }
-
-    m_audioCodecCtx = avcodec_alloc_context3(codec);
-    if (!m_audioCodecCtx) {
-        qCritical() << "Cannot allocate audio codec context";
-        return false;
-    }
-
-    if (avcodec_parameters_to_context(m_audioCodecCtx, par) < 0)
-    {
-        qCritical() << "avcodec_parameters_to_context failed for audio";
-        return false;
-    }
-
-    if (avcodec_open2(m_audioCodecCtx, codec, nullptr) < 0)
-    {
-        qCritical() << "Cannot open audio codec";
-        return false;
-    }
-
-    m_audioFrame = av_frame_alloc();
-    if (!m_audioFrame)
-    {
-        qCritical() << "Cannot allocate audio frame";
-        return false;
-    }
-
-    AVChannelLayout out_ch_layout;
-    av_channel_layout_default(&out_ch_layout, 2);
-
-    if (swr_alloc_set_opts2(&m_swrCtx,
-                            &out_ch_layout, AV_SAMPLE_FMT_S16, 44100,
-                            &m_audioCodecCtx->ch_layout, m_audioCodecCtx->sample_fmt,
-                            m_audioCodecCtx->sample_rate, 0, nullptr) < 0 ||
-        swr_init(m_swrCtx) < 0)
-    {
-        qCritical() << "Cannot initialize resampler";
-        return false;
-    }
-
-    return true;
-}
-
-void DecodeWorker::cleanup()
-{
-    if (m_swrCtx)
-    {
-        swr_free(&m_swrCtx);
-    }
-    if (m_audioFrame)
-    {
-        av_frame_free(&m_audioFrame);
-    }
-    if (m_audioCodecCtx)
-    {
-        avcodec_free_context(&m_audioCodecCtx);
-    }
-    if (m_swsCtx)
-    {
-        sws_freeContext(m_swsCtx);
-    }
-    if (m_videoFrame)
-    {
-        av_frame_free(&m_videoFrame);
-    }
-    if (m_videoCodecCtx)
-    {
-        avcodec_free_context(&m_videoCodecCtx);
-    }
-    if (m_formatCtx)
-    {
-        avformat_close_input(&m_formatCtx);
-    }
-}
-
-// bool DecodeWorker::openMedia()
-// {
-//     // 1. 打开文件
-//     m_formatCtx = avformat_alloc_context();
-//     if (avformat_open_input(&m_formatCtx, m_filePath.toUtf8().constData(), nullptr, nullptr) != 0)
-//     {
-//         qCritical() << "Cannot open file:" << m_filePath;
-//         return false;
-//     }
-//     if (avformat_find_stream_info(m_formatCtx, nullptr) < 0)
-//     {
-//         qCritical() << "Cannot find stream info";
-//         avformat_close_input(&m_formatCtx);
-//         return false;
-//     }
-
-//     // 2. 查找视频流和音频流
-//     m_videoStreamIdx = -1;
-//     m_audioStreamIdx = -1;
-//     for (unsigned int i = 0; i < m_formatCtx->nb_streams; ++i)
-//     {
-//         AVCodecParameters *par = m_formatCtx->streams[i]->codecpar;
-//         if (par->codec_type == AVMEDIA_TYPE_VIDEO && m_videoStreamIdx == -1)
-//         {
-//             m_videoStreamIdx = i;
-//         }
-//         else if (par->codec_type == AVMEDIA_TYPE_AUDIO && m_audioStreamIdx == -1)
-//         {
-//             m_audioStreamIdx = i;
-//         }
-//     }
-
-//     if (m_videoStreamIdx == -1 && m_audioStreamIdx == -1)
-//     {
-//         qCritical() << "No video or audio stream found";
-//         avformat_close_input(&m_formatCtx);
-//         return false;
-//     }
-
-//     // 3. 初始化视频解码器
-//     if (m_videoStreamIdx != -1)
-//     {
-//         const AVCodec *codec = nullptr;
-//         AVCodecParameters *par = m_formatCtx->streams[m_videoStreamIdx]->codecpar;
-
-//         m_videoCodecCtx = avcodec_alloc_context3(nullptr);
-//         if (m_videoCodecCtx)
-//         {
-//             if (avcodec_parameters_to_context(m_videoCodecCtx, par) < 0)
-//             {
-//                 av_log(nullptr, AV_LOG_ERROR, "avcodec_parameters_to_context function exec failed.\n");
-//                 avformat_close_input(&m_formatCtx);
-//                 return false;
-//             }
-
-//             codec = avcodec_find_decoder(par->codec_id);
-//             if (!codec)
-//             {
-//                 av_log(nullptr, AV_LOG_ERROR, "Video codec not found\n");
-//                 avformat_close_input(&m_formatCtx);
-//                 return false;
-//             }
-//         }
-//         else
-//         {
-//             av_log(nullptr, AV_LOG_ERROR, "Input codec context is nullptr.\n");
-//             return false;
-//         }
-
-//         // 打开解码器
-//         if (avcodec_open2(m_videoCodecCtx, codec, nullptr) < 0)
-//         {
-//             av_log(nullptr, AV_LOG_ERROR, "Cannot open video codec\n");
-//             return false;
-//         }
-
-//         // 分配视频帧
-//         m_videoFrame = av_frame_alloc();
-//         if (!m_videoFrame)
-//         {
-//             av_log(nullptr, AV_LOG_ERROR, "Cannot allocate video frame\n");
-//             return false;
-//         }
-
-//         unsigned char* out_buffer = (unsigned char *)av_malloc(av_image_get_buffer_size(AV_PIX_FMT_YUV420P,
-//                                                                           m_videoCodecCtx->width, m_videoCodecCtx->height, 1));
-
-//         // 将frame与buffer绑定
-//         av_image_fill_arrays(m_videoFrame->data, m_videoFrame->linesize, out_buffer,
-//                              AV_PIX_FMT_YUV420P, m_videoCodecCtx->width, m_videoCodecCtx->height, 1);
-
-//         // 打印视频文件的信息
-//         av_log(nullptr, AV_LOG_INFO, "======================== File Information =================\n");
-//         av_dump_format(m_formatCtx, 0, m_filePath.toUtf8().data(), 0);
-//         av_log(nullptr, AV_LOG_INFO, "======================== File Information END=================\n");
-
-//         // 初始化色彩转换上下文 (YUV -> RGB32)
-//         m_swsCtx = sws_getContext(m_videoCodecCtx->width, m_videoCodecCtx->height,
-//                                   m_videoCodecCtx->pix_fmt,
-//                                   m_videoCodecCtx->width, m_videoCodecCtx->height,
-//                                   AV_PIX_FMT_YUV420P, SWS_BICUBIC, nullptr, nullptr, nullptr);
-//         if (!m_swsCtx)
-//         {
-//             av_log(nullptr, AV_LOG_ERROR, "Cannot create sws context\n");
-//             return false;
-//         }
-//     }
-
-//     // 4. 初始化音频解码器
-//     if (m_audioStreamIdx != -1)
-//     {
-//         AVCodecParameters *par = m_formatCtx->streams[m_audioStreamIdx]->codecpar;
-//         const AVCodec *codec = avcodec_find_decoder(par->codec_id);
-//         if (!codec)
-//         {
-//             qCritical() << "Audio codec not found";
-//             return false;
-//         }
-//         m_audioCodecCtx = avcodec_alloc_context3(codec);
-//         avcodec_parameters_to_context(m_audioCodecCtx, par);
-//         if (avcodec_open2(m_audioCodecCtx, codec, nullptr) < 0)
-//         {
-//             qCritical() << "Cannot open audio codec";
-//             return false;
-//         }
-//         m_audioFrame = av_frame_alloc();
-//         if (!m_audioFrame)
-//         {
-//             qCritical() << "Cannot allocate audio frame";
-//             return false;
-//         }
-
-//         // 初始化音频重采样上下文 (转换为 44100Hz, 2通道, S16)
-//         AVChannelLayout out_ch_layout = AV_CHANNEL_LAYOUT_STEREO;
-//         const AVChannelLayout *in_ch_layout = &m_audioCodecCtx->ch_layout;
-//         int out_sample_rate = 44100;
-//         enum AVSampleFormat out_sample_fmt = AV_SAMPLE_FMT_S16;
-//         int ret = swr_alloc_set_opts2(&m_swrCtx, &out_ch_layout, out_sample_fmt, out_sample_rate,
-//                                       in_ch_layout, m_audioCodecCtx->sample_fmt,
-//                                       m_audioCodecCtx->sample_rate, 0, nullptr);
-//         if (!ret || swr_init(m_swrCtx) < 0)
-//         {
-//             qCritical() << "Cannot create swr context";
-//             return false;
-//         }
-//     }
-
-//     // 5. 发送总时长信号
-//     qint64 durationMs = m_formatCtx->duration / (AV_TIME_BASE / 1000);
-//     emit durationChanged(durationMs);
-//     return true;
-// }
-
-void DecodeWorker::closeMedia()
-{
-    if (m_swsCtx) {
-        sws_freeContext(m_swsCtx);
-        m_swsCtx = nullptr;
-    }
-    if (m_swrCtx) {
-        swr_free(&m_swrCtx);
-    }
-    if (m_videoFrame) {
-        av_frame_free(&m_videoFrame);
-    }
-    if (m_audioFrame) {
-        av_frame_free(&m_audioFrame);
-    }
-    if (m_videoCodecCtx) {
-        avcodec_free_context(&m_videoCodecCtx);
-    }
-    if (m_audioCodecCtx) {
-        avcodec_free_context(&m_audioCodecCtx);
-    }
-    if (m_formatCtx) {
-        avformat_close_input(&m_formatCtx);
-    }
-    m_videoStreamIdx = -1;
-    m_audioStreamIdx = -1;
-}
-
-void DecodeWorker::runDecoding()
-{
-    if (!openMedia())
-    {
-        emit playbackFinished();
-        return;
-    }
-
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt)
-    {
-        emit playbackFinished();
-        closeMedia();
-        return;
-    }
-
-    qint64 lastPosEmit = 0;
-    while (m_running)
-    {
-        // 处理暂停
-        if (m_paused)
+        for (unsigned int idx = 0; idx < pFormatCtx->nb_streams; idx++)
         {
-            QMutexLocker locker(&m_mutex);
-            m_cond.wait(&m_mutex);
+            if (pFormatCtx->streams[idx]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && stmVedioIdx == -1)
+            {
+                stmVedioIdx = idx;
+                continue;
+            }
+            if (pFormatCtx->streams[idx]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && stmAudioIdx == -1)
+            {
+                stmAudioIdx = idx;
+                continue;
+            }
+        }
+        if (-1 == stmVedioIdx || -1 == stmAudioIdx)
+        {
+            qDebug() << "[ERROR]: "<< "Find stream failed.";
+            bRst = false;
+            break;
+        }
+
+        if (!initDecoder(pFormatCtx, &pVideoCodecCtx, &stmVedioIdx, AVMEDIA_TYPE_VIDEO))
+        {
+            qDebug() << "[ERROR]: "<< "init video decoder failed.";
+            bRst = false;
+            break;
+        }
+        if (!initDecoder(pFormatCtx, &pAudioCodecCtx, &stmAudioIdx, AVMEDIA_TYPE_AUDIO))
+        {
+            qDebug() << "[ERROR]: "<< "init audio decoder failed.";
+            bRst = false;
+            break;
+        }
+
+        if (!pVideoCodecCtx && !pAudioCodecCtx)
+        {
+            avformat_close_input(&pFormatCtx);
+            bRst = false;
+            break;
+        }
+
+
+        // Vedio
+        swsCtx = sws_getContext(
+            pVideoCodecCtx->width, pVideoCodecCtx->height, pVideoCodecCtx->pix_fmt,
+            OUTPUT_WIDTH, OUTPUT_HEIGHT, AV_PIX_FMT_RGB32,
+            SWS_BICUBIC, nullptr, nullptr, nullptr);
+        if (!swsCtx)
+        {
+            qDebug() << "[ERROR]: "<< "sws_getContext failed.";
+            bRst = false;
+            break;
+        }
+
+        // Audio
+        AVChannelLayout outChLayout;
+        AVSampleFormat outSampleFmt = AV_SAMPLE_FMT_S16;
+        int outSampleRate = 44100;
+        int out_channels = 2;
+        av_channel_layout_default(&outChLayout, out_channels);
+        int ret = swr_alloc_set_opts2(&swrCtx,
+                                      &outChLayout, outSampleFmt, outSampleRate,
+                                      &pAudioCodecCtx->ch_layout, pAudioCodecCtx->sample_fmt, pAudioCodecCtx->sample_rate,
+                                      0, nullptr);
+        if (ret < 0 || swr_init(swrCtx) < 0)
+        {
+            qDebug() << "[ERROR]: "<<"swr_alloc_set_opts2 Failed: " << ret;
+            bRst = false;
+            break;
+        }
+
+        // 打印文件信息（可选）
+        av_log(nullptr, AV_LOG_INFO, "======================== File Information BEGIN =======================\n");
+        av_dump_format(pFormatCtx, 0, sFile.toUtf8().constData(), 0);
+        av_log(nullptr, AV_LOG_INFO, "======================== File Information END =========================\n");
+
+        qint64 durationMs = 0;
+        if (pFormatCtx->duration != AV_NOPTS_VALUE)
+        {
+            durationMs = pFormatCtx->duration / (AV_TIME_BASE / 1000);
+        }
+        emit durationChanged(durationMs);
+
+        // NOTE: Read Frame
+        pPkt = av_packet_alloc();
+        pFrame = av_frame_alloc();
+        AVStream* videoStream = pFormatCtx->streams[stmVedioIdx];
+        double timeBase = av_q2d(videoStream->time_base);
+        double startTime = av_gettime_relative() / 1000000.0;   // 开始播放的时钟
+        while (av_read_frame(pFormatCtx, pPkt) >= 0)
+        {
+            if (pPkt->stream_index == stmVedioIdx)
+            {
+                if (!decodeVideoFrame(pVideoCodecCtx, swsCtx, pPkt, pFrame, timeBase, startTime)) continue;
+            }
+            else if (pPkt->stream_index == stmAudioIdx)
+            {
+                if (!decodeAudioFrame(pAudioCodecCtx, swrCtx, pPkt, pFrame, outSampleFmt, outSampleRate, out_channels)) continue;
+            }
+            av_packet_unref(pPkt);   // 必须释放，避免内存泄漏
+        }
+    } while(0);
+
+    // Clear
+    av_packet_free(&pPkt);
+    sws_freeContext(swsCtx);
+    swr_free(&swrCtx);
+    av_frame_free(&pFrame);
+    avcodec_free_context(&pAudioCodecCtx);
+    avcodec_free_context(&pVideoCodecCtx);
+    avformat_close_input(&pFormatCtx);
+
+    return bRst;
+}
+
+bool DecodeWorker::decodeVideoFrame(AVCodecContext *pCodecCtx, SwsContext* swsCtx, AVPacket *pPkt, AVFrame *pFrame, double timeBase, double startTime)
+{
+    int ret = avcodec_send_packet(pCodecCtx, pPkt);
+    if (ret < 0 && ret != AVERROR_EOF)
+    {
+        char errbuf[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        qWarning() << "avcodec_send_packet error:" << errbuf;
+        av_packet_unref(pPkt);
+        return false;
+    }
+
+    while (avcodec_receive_frame(pCodecCtx, pFrame) == 0)
+    {
+        // 获取当前帧的 PTS
+        int64_t pts = pFrame->pts;
+        if (pts == AV_NOPTS_VALUE)
+            pts = pFrame->pkt_dts;  // 回退使用 DTS
+        double framePts = pts * timeBase;
+
+        // 计算该帧应该从起点后多少秒播放
+        double targetTime = startTime + framePts;
+        double now = av_gettime_relative() / 1000000.0;
+        double wait = targetTime - now;
+        if (wait > 0)
+        {
+            QThread::usleep(wait * 1000000);
+        }
+        else if (wait < -0.1)
+        {
+            // 如果当前帧已经落后太多，可选择跳过（直接 av_frame_unref 不发送）
+            qDebug() << "Frame too late, skip";
+            av_frame_unref(pFrame);
             continue;
         }
 
-        // 处理跳转
-        if (m_seekTarget >= 0)
+        QImage rgbImage(OUTPUT_WIDTH, OUTPUT_HEIGHT, QImage::Format_RGB32);
+        uint8_t *dst[] = { rgbImage.bits() };
+        int dstLinesize[] = { (int)rgbImage.bytesPerLine() };
+        sws_scale(swsCtx, pFrame->data, pFrame->linesize,
+                  0, pFrame->height, dst, dstLinesize);
+        emit videoFrameReady(rgbImage.copy());
+        av_frame_unref(pFrame);
+    }
+
+    return true;
+}
+
+bool DecodeWorker::decodeAudioFrame(AVCodecContext *pCodecCtx, SwrContext *pSwrCtx, AVPacket *pPkt, AVFrame *pFrame, AVSampleFormat out_sample_fmt, int out_sample_rate, int out_channels)
+{
+    int ret = avcodec_send_packet(pCodecCtx, pPkt);
+    if (ret < 0)
+    {
+        qDebug() << "[ERROR]: Error sending audio packet";
+        return false;
+    }
+
+    while (ret >= 0)
+    {
+        ret = avcodec_receive_frame(pCodecCtx, pFrame);
+        if (ret == AVERROR(EAGAIN) ||  ret == AVERROR_EOF) break;
+        else if (ret < 0)
         {
-            qint64 seekTarget = m_seekTarget * 1000; // ms -> AV_TIME_BASE
-            int stmIdx = (m_videoStreamIdx != -1) ? m_videoStreamIdx : m_audioStreamIdx;
-            int64_t seekPos = av_rescale_q(seekTarget, av_make_q(1, AV_TIME_BASE), m_formatCtx->streams[stmIdx]->time_base);
-            if (av_seek_frame(m_formatCtx, -1, seekPos, AVSEEK_FLAG_BACKWARD) < 0)
-            {
-                qWarning() << "Seek failed";
-            }
-            else
-            {
-                if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
-                if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
-                m_audioClock = (qint64)m_seekTarget;
-            }
-            m_seekTarget = -1;
+            qDebug() << "[ERROR]: Error receiving audio frame";
+            break;
         }
 
-        // 读取包
-        int ret = av_read_frame(m_formatCtx, pkt);
+        int max_dst_samples = av_rescale_rnd(swr_get_delay(pSwrCtx, pFrame->sample_rate) + pFrame->nb_samples,
+                                             out_sample_rate, pFrame->sample_rate, AV_ROUND_UP);
+
+        uint8_t **dst_data = nullptr;
+        int dst_linesize = 0;
+        int ret = av_samples_alloc_array_and_samples(&dst_data, &dst_linesize,
+                                                     out_channels, max_dst_samples,
+                                                     out_sample_fmt, 0);
         if (ret < 0)
         {
-            if (ret == AVERROR_EOF)
-            {
-                qDebug() << "==============";
-                break; // 播放结束
-            }
-            continue; // 其他错误忽略
+            qDebug() << "Failed to allocate audio buffer" << ret;
+            return false;
         }
 
-        if (pkt->stream_index == m_videoStreamIdx)
+        ret = swr_convert(pSwrCtx, dst_data, max_dst_samples,
+                          const_cast<const uint8_t **>(pFrame->extended_data), pFrame->nb_samples);
+        if (ret < 0)
         {
-            decodeVideo(pkt);
+            qDebug() << "Failed to convert audio" << ret;
+            av_freep(&dst_data[0]);
+            av_freep(&dst_data);
+            return false;
         }
-        else if (pkt->stream_index == m_audioStreamIdx)
-        {
-            decodeAudio(pkt);
-        }
-        av_packet_unref(pkt);
 
-        // 发送当前播放位置（每秒最多10次）
-        qint64 now = m_audioClock.load();
-        if (now - lastPosEmit > 100)
+        int dst_bufsize = av_samples_get_buffer_size(&dst_linesize, out_channels, ret, out_sample_fmt, 1);
+        if (dst_bufsize < 0)
         {
-            emit positionChanged(now);
-            lastPosEmit = now;
+            qDebug() << "Failed to get converted audio buffer size" << ret;
+            av_freep(&dst_data[0]);
+            av_freep(&dst_data);
+            return false;
         }
+
+        QByteArray audioData(reinterpret_cast<char *>(dst_data[0]), dst_bufsize);
+        emit audioBufferReady(audioData);
+        av_freep(&dst_data[0]);
+        av_freep(&dst_data);
     }
 
-    av_packet_free(&pkt);
-    closeMedia();
-    emit playbackFinished();
+    return true;
 }
 
-void DecodeWorker::decodeVideo(AVPacket *pkt)
+void DecodeWorker::convertYUVToRGB(const AVFrame *frame, QImage &outImage)
 {
-    if (!m_videoCodecCtx) return;
 
-    avcodec_send_packet(m_videoCodecCtx, pkt);
-    while (avcodec_receive_frame(m_videoCodecCtx, m_videoFrame) == 0)
-    {
-        qDebug() << "=-====================";
-        // 计算 PTS (毫秒)
-        int64_t pts = m_videoFrame->best_effort_timestamp;
-        if (pts == AV_NOPTS_VALUE)
-        {
-            pts = m_videoFrame->pts;
-        }
-        AVRational tb = m_formatCtx->streams[m_videoStreamIdx]->time_base;
-        int64_t ptsMs = av_rescale_q(pts, tb, AVRational{1, 1000});
-
-        // 简单的音视频同步：如果视频帧超前于音频时钟，则等待
-        while (ptsMs > m_audioClock.load() && !m_paused && m_running)
-        {
-            QThread::msleep(1);
-        }
-
-        // 转换为 RGB 图像
-        QImage rgbImage(m_videoCodecCtx->width, m_videoCodecCtx->height, QImage::Format_RGB32);
-        uint8_t *dst_data[1] = { rgbImage.bits() };
-        int dst_linesize[1] = { (int)rgbImage.bytesPerLine() };
-        sws_scale(m_swsCtx, m_videoFrame->data, m_videoFrame->linesize,
-                  0, m_videoCodecCtx->height, dst_data, dst_linesize);
-        emit videoFrameReady(rgbImage);
-    }
 }
 
-void DecodeWorker::decodeAudio(AVPacket *pkt)
+void DecodeWorker::convertAudioToS16(const AVFrame *frame, QByteArray &outData)
 {
-    if (!m_audioCodecCtx) return;
 
-    avcodec_send_packet(m_audioCodecCtx, pkt);
-    while (avcodec_receive_frame(m_audioCodecCtx, m_audioFrame) == 0)
-    {
-        // 计算 PTS 作为音频时钟
-        int64_t pts = m_audioFrame->pts;
-        if (pts == AV_NOPTS_VALUE)
-        {
-            pts = m_audioFrame->best_effort_timestamp;
-        }
-        AVRational tb = m_formatCtx->streams[m_audioStreamIdx]->time_base;
-        int64_t ptsMs = av_rescale_q(pts, tb, AVRational{1, 1000});
-        m_audioClock = ptsMs;
-
-        // 重采样到 44100Hz, 立体声, S16
-        int out_nb_samples = swr_get_out_samples(m_swrCtx, m_audioFrame->nb_samples);
-        int max_out_size = out_nb_samples * 2 * 2; // 2ch * 2 bytes/sample
-        QByteArray pcmData(max_out_size, Qt::Uninitialized);
-        uint8_t *out_buffer = reinterpret_cast<uint8_t*>(pcmData.data());
-        int out_samples = swr_convert(m_swrCtx, &out_buffer, out_nb_samples,
-                                      (const uint8_t**)m_audioFrame->data, m_audioFrame->nb_samples);
-        if (out_samples > 0)
-        {
-            int data_size = out_samples * 2 * 2; // 2 channels * 2 bytes
-            pcmData.resize(data_size);
-            emit audioBufferReady(pcmData);
-        }
-    }
 }

@@ -24,11 +24,13 @@ include($$PWD/src/ui/ui.pri)
 
 SOURCES += \
     src/main.cpp \
+    src/utils/decode.cpp \
     src/utils/decodeworker.cpp \
     src/utils/audiooutput.cpp \
     src/utils/ffmpeg_utils.cpp
 
 HEADERS += \
+    src/utils/decode.h \
     src/utils/decodeworker.h \
     src/utils/audiooutput.h \
     src/utils/ffmpeg_utils.h

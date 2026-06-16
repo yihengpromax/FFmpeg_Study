@@ -13,13 +13,11 @@ extern "C"
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/time.h>
 }
 
-struct AVFormatContext;
-struct AVCodecContext;
-struct SwsContext;
-struct SwrContext;
-struct AVFrame;
+#define OUTPUT_WIDTH 800
+#define OUTPUT_HEIGHT 600
 
 class DecodeWorker : public QObject
 {
@@ -30,7 +28,7 @@ public:
 
     void setMediaFile(const QString &path);
 
-    Q_INVOKABLE void start();   // 开始解码（需在目标线程调用）
+    Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void play();
     Q_INVOKABLE void pause();
@@ -46,17 +44,14 @@ signals:
     void positionChanged(qint64 ms);   // 当前播放位置（毫秒）
 
 private:
-    void runDecoding();      // 主解码循环
-    bool openMedia();
-    bool openInput();
-    bool findStreams();
-    bool initVideo();
-    bool initAudio();
-    void cleanup();
+    bool initDecoder(AVFormatContext *pFormatCtx, AVCodecContext **pCodecCtx, int *stmIdx, AVMediaType mediaType);
+    bool decodeVideoFrame(AVCodecContext *pCodecCtx, SwsContext* swsCtx, AVPacket *pPkt, AVFrame *pFrame,
+                          double timeBase, double startTime);
+    bool decodeAudioFrame(AVCodecContext *pCodecCtx, SwrContext* pSwrCtx, AVPacket *pPkt, AVFrame* pFrame, AVSampleFormat out_sample_fmt,
+                          int out_sample_rate, int out_channels);
+    bool playVideo(const QString& sFile);
 
-    void closeMedia();
-    void decodeVideo(AVPacket *pkt);
-    void decodeAudio(AVPacket *pkt);
+
     void convertYUVToRGB(const AVFrame *frame, QImage &outImage);
     void convertAudioToS16(const AVFrame *frame, QByteArray &outData);
 
@@ -67,17 +62,6 @@ private:
 
     QMutex m_mutex;
     QWaitCondition m_cond;
-
-    // FFmpeg 相关
-    AVFormatContext *m_formatCtx = nullptr;
-    int m_videoStreamIdx = -1;
-    int m_audioStreamIdx = -1;
-    AVCodecContext *m_videoCodecCtx = nullptr;
-    AVCodecContext *m_audioCodecCtx = nullptr;
-    SwsContext *m_swsCtx = nullptr;
-    SwrContext *m_swrCtx = nullptr;
-    AVFrame *m_videoFrame = nullptr;
-    AVFrame *m_audioFrame = nullptr;
 
     // 音视频同步基准（由音频提供，单位毫秒）
     std::atomic<qint64> m_audioClock;

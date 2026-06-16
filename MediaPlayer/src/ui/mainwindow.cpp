@@ -88,9 +88,8 @@ void MainWindow::startPlayback(const QString &filePath)
     if (m_decodeWorker->isRunning())
     {
         m_decodeWorker->stop();
+        QThread::sleep(1);
     }
-    // 停止后等待一小段时间确保线程清理完成
-    QThread::sleep(1);
     m_decodeWorker->setMediaFile(filePath);
     onSeek(0);
     QMetaObject::invokeMethod(m_decodeWorker, "start", Qt::QueuedConnection);

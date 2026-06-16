@@ -46,8 +46,8 @@ void AudioOutput::writeData(const QByteArray &data)
     {
         m_audioBuffer->write(data);
         // 简单的缓冲控制：如果积压太多，就等待一下（避免内存无限增长）
-        while (m_audioBuffer->size() > 1024 * 1024)
-        { // 1MB 阈值
+        while (m_audioBuffer->size() > 1024 * 1024) // 1MB 阈值
+        {
             locker.unlock();
             QThread::msleep(10);
             locker.relock();
@@ -69,7 +69,8 @@ void AudioOutput::reset()
 qint64 AudioOutput::getPlaybackClock() const
 {
     QMutexLocker locker(&m_mutex);
-    if (m_audioOutput && m_audioOutput->state() == QAudio::ActiveState) {
+    if (m_audioOutput && m_audioOutput->state() == QAudio::ActiveState)
+    {
         // 返回已播放的微秒数
         return m_audioOutput->processedUSecs();
     }

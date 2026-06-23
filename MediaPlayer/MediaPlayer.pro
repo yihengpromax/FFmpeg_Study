@@ -36,3 +36,6 @@ HEADERS += \
     src/utils/ffmpeg_utils.h
 
 RESOURCES += resources.qrc
+
+FORMS += \
+    dialog.ui

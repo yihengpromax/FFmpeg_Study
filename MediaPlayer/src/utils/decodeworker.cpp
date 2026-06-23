@@ -247,7 +247,7 @@ bool DecodeWorker::decodeVideoFrame(AVCodecContext *pCodecCtx, SwsContext* swsCt
     {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, errbuf, sizeof(errbuf));
-        qWarning() << "avcodec_send_packet error:" << errbuf;
+        qDebug() << "[ERROR]: avcodec_send_packet error:" << errbuf;
         av_packet_unref(pPkt);
         return false;
     }
@@ -317,7 +317,7 @@ bool DecodeWorker::decodeAudioFrame(AVCodecContext *pCodecCtx, SwrContext *pSwrC
                                                      out_sample_fmt, 0);
         if (ret < 0)
         {
-            qDebug() << "Failed to allocate audio buffer" << ret;
+            qDebug() << "[ERROR]: Failed to allocate audio buffer" << ret;
             return false;
         }
 
@@ -325,7 +325,7 @@ bool DecodeWorker::decodeAudioFrame(AVCodecContext *pCodecCtx, SwrContext *pSwrC
                           const_cast<const uint8_t **>(pFrame->extended_data), pFrame->nb_samples);
         if (ret < 0)
         {
-            qDebug() << "Failed to convert audio" << ret;
+            qDebug() << "[ERROR]: Failed to convert audio" << ret;
             av_freep(&dst_data[0]);
             av_freep(&dst_data);
             return false;
@@ -334,7 +334,7 @@ bool DecodeWorker::decodeAudioFrame(AVCodecContext *pCodecCtx, SwrContext *pSwrC
         int dst_bufsize = av_samples_get_buffer_size(&dst_linesize, out_channels, ret, out_sample_fmt, 1);
         if (dst_bufsize < 0)
         {
-            qDebug() << "Failed to get converted audio buffer size" << ret;
+            qDebug() << "[ERROR]: Failed to get converted audio buffer size" << ret;
             av_freep(&dst_data[0]);
             av_freep(&dst_data);
             return false;
